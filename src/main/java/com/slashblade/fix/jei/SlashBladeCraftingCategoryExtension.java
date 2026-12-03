@@ -115,9 +115,10 @@ public class SlashBladeCraftingCategoryExtension implements ICraftingCategoryExt
 
     public ItemStack getOutputStack(SlashBladeShapedRecipe recipe) {
         ResourceLocation outputBlade = recipe.getOutputBlade();
+        boolean hasNamedOutput = isNamedBladeId(outputBlade);
 
         // 1. 优先尝试从拔刀剑定义注册表中获取权威成品（无论物理上是基底刀还是独立刀物品）
-        if (outputBlade != null && !outputBlade.equals(SlashBlade.prefix("none"))) {
+        if (hasNamedOutput) {
             ItemStack resolved = getBladeFromRegistry(outputBlade);
             if (!resolved.isEmpty()) {
                 return resolved;
@@ -132,7 +133,9 @@ public class SlashBladeCraftingCategoryExtension implements ICraftingCategoryExt
             if (access != null) {
                 ItemStack result = recipe.getResultItem(access);
                 if (!result.isEmpty()) {
-                    ensureBladeStateInitialized(result, outputBlade);
+                    if (hasNamedOutput) {
+                        ensureBladeStateInitialized(result, outputBlade);
+                    }
                     return result;
                 }
             }
@@ -140,11 +143,20 @@ public class SlashBladeCraftingCategoryExtension implements ICraftingCategoryExt
         }
 
         // 3. 权威定义与配方自主解析均未成功时的智能保底
-        return outputBlade != null ? createFallbackBlade(outputBlade) : recipe.getResultStack().copy();
+        if (hasNamedOutput) {
+            return createFallbackBlade(outputBlade);
+        }
+        return outputBlade != null ? new ItemStack(SlashBladeItems.SLASHBLADE.get()) : recipe.getResultStack().copy();
+    }
+
+    private static boolean isNamedBladeId(@Nullable ResourceLocation bladeName) {
+        return bladeName != null
+                && !bladeName.equals(SlashBlade.prefix("none"))
+                && !bladeName.equals(SlashBlade.prefix("slashblade"));
     }
 
     private ItemStack getBladeFromRegistry(ResourceLocation bladeName) {
-        if (bladeName == null || bladeName.equals(SlashBlade.prefix("none"))) {
+        if (!isNamedBladeId(bladeName)) {
             return ItemStack.EMPTY;
         }
         try {
@@ -177,7 +189,7 @@ public class SlashBladeCraftingCategoryExtension implements ICraftingCategoryExt
             }
         }
         ItemStack blade = new ItemStack(item);
-        if (bladeName != null) {
+        if (isNamedBladeId(bladeName)) {
             BladeStateAccess.of(blade).ifPresent(state -> {
                 state.setNonEmpty();
                 state.setTranslationKey(Util.makeDescriptionId("item", bladeName));
@@ -187,7 +199,7 @@ public class SlashBladeCraftingCategoryExtension implements ICraftingCategoryExt
     }
 
     private static void ensureBladeStateInitialized(ItemStack blade, @Nullable ResourceLocation bladeName) {
-        if (blade.isEmpty() || !(blade.getItem() instanceof ItemSlashBlade)) {
+        if (blade.isEmpty() || !(blade.getItem() instanceof ItemSlashBlade) || !isNamedBladeId(bladeName)) {
             return;
         }
         boolean needsKey = BladeStateAccess.of(blade)
@@ -198,17 +210,11 @@ public class SlashBladeCraftingCategoryExtension implements ICraftingCategoryExt
                 .orElse(true);
 
         if (needsKey) {
-            ResourceLocation targetId = bladeName;
-            if (targetId == null) {
-                targetId = BuiltInRegistries.ITEM.getKey(blade.getItem());
-            }
-            if (targetId != null) {
-                String translationKey = Util.makeDescriptionId("item", targetId);
-                BladeStateAccess.of(blade).ifPresent(state -> {
-                    state.setNonEmpty();
-                    state.setTranslationKey(translationKey);
-                });
-            }
+            String translationKey = Util.makeDescriptionId("item", bladeName);
+            BladeStateAccess.of(blade).ifPresent(state -> {
+                state.setNonEmpty();
+                state.setTranslationKey(translationKey);
+            });
         }
     }
 
@@ -237,7 +243,7 @@ public class SlashBladeCraftingCategoryExtension implements ICraftingCategoryExt
 
     private List<ItemStack> getBladeDisplayStacks(Ingredient original, SlashBladeIngredient ingredient, @Nullable RequestDefinition req) {
         List<ItemStack> list = new ArrayList<>();
-        if (req != null && req.name() != null && !req.name().equals(SlashBlade.prefix("none"))) {
+        if (req != null && isNamedBladeId(req.name())) {
             ItemStack stack = getBladeFromRegistry(req.name());
             if (stack.isEmpty()) {
                 stack = createFallbackBlade(req.name());
@@ -251,9 +257,6 @@ public class SlashBladeCraftingCategoryExtension implements ICraftingCategoryExt
             if (items.length > 0) {
                 for (ItemStack item : items) {
                     ItemStack copy = item.copy();
-                    if (copy.getItem() instanceof ItemSlashBlade) {
-                        ensureBladeStateInitialized(copy, null);
-                    }
                     list.add(copy);
                 }
             } else {

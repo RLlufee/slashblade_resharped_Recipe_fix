@@ -4,14 +4,17 @@ import com.slashblade.fix.SlashBladeResharpedRecipeFix;
 import mods.flammpfeil.slashblade.capability.slashblade.BladeStateAccess;
 import mods.flammpfeil.slashblade.capability.slashblade.ISlashBladeState;
 import mods.flammpfeil.slashblade.item.ItemSlashBlade;
-import mods.flammpfeil.slashblade.registry.SlashBladeItems;
 import net.minecraft.world.item.ItemStack;
+import net.minecraft.world.item.Item;
+import net.minecraft.core.registries.BuiltInRegistries;
 import net.neoforged.fml.ModList;
 import net.neoforged.fml.loading.LoadingModList;
 
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.HashMap;
+import java.util.Map;
 import java.util.Objects;
 import java.util.Optional;
 
@@ -23,10 +26,14 @@ import java.util.Optional;
 public class EmiSlashBladeFix {
 
     private static boolean patched = false;
+    private static Object cachedSafeComparison = null;
     private static Method getItemStackMethod = null;
 
     public static synchronized void init() {
         if (patched) {
+            if (cachedSafeComparison != null) {
+                applyToAllSlashBladeItems(cachedSafeComparison);
+            }
             return;
         }
 
@@ -66,6 +73,7 @@ public class EmiSlashBladeFix {
 
             Method ofMethod = comparisonClass.getMethod("of", predicateClass);
             Object safeComparison = ofMethod.invoke(null, proxyPredicate);
+            cachedSafeComparison = safeComparison;
 
             // 替换官方拔刀剑的 EMIUtils.SLASHBLADE_COMPARISON 静态字段
             Class<?> emiUtilsClass = Class.forName("mods.flammpfeil.slashblade.compat.emi.EMIUtils");
@@ -73,10 +81,44 @@ public class EmiSlashBladeFix {
             field.setAccessible(true);
             field.set(null, safeComparison);
 
+            // 覆盖 EMI 默认比较器。EMI 初始值是不可变 Map，需要在首次写入时替换为可变副本。
+            applyToAllSlashBladeItems(safeComparison);
+
             patched = true;
             SlashBladeResharpedRecipeFix.LOGGER.info("[EmiSlashBladeFix] 成功修复并替换 1.21.1 EMIUtils.SLASHBLADE_COMPARISON 比较器，彻底杜绝 NPE 与比较器禁用导致的混淆合成！");
         } catch (Throwable t) {
             SlashBladeResharpedRecipeFix.LOGGER.warn("[EmiSlashBladeFix] 尝试修复 EMIUtils.SLASHBLADE_COMPARISON 时遇到异常: {}", t.getMessage());
+        }
+    }
+
+    @SuppressWarnings("unchecked")
+    private static void applyToAllSlashBladeItems(Object safeComparison) {
+        try {
+            Class<?> defaultsClass = Class.forName("dev.emi.emi.registry.EmiComparisonDefaults");
+            Field comparisonsField = defaultsClass.getDeclaredField("comparisons");
+            comparisonsField.setAccessible(true);
+            Object mapObj = comparisonsField.get(null);
+            if (!(mapObj instanceof Map<?, ?> rawMap)) {
+                return;
+            }
+
+            Map<Object, Object> comparisons = (Map<Object, Object>) rawMap;
+            try {
+                for (Item item : BuiltInRegistries.ITEM) {
+                    if (item instanceof ItemSlashBlade) {
+                        comparisons.put(item, safeComparison);
+                    }
+                }
+            } catch (UnsupportedOperationException immutableMap) {
+                comparisons = new HashMap<>(comparisons);
+                for (Item item : BuiltInRegistries.ITEM) {
+                    if (item instanceof ItemSlashBlade) {
+                        comparisons.put(item, safeComparison);
+                    }
+                }
+                comparisonsField.set(null, comparisons);
+            }
+        } catch (Throwable ignored) {
         }
     }
 
@@ -130,15 +172,14 @@ public class EmiSlashBladeFix {
             boolean hasKeyA = !keyA.isEmpty();
             boolean hasKeyB = !keyB.isEmpty();
 
-            // 1. 如果双方都指定了名刀 translationKey（或独立注册刀的 descriptionId），严格按名刀标识比对
-            // 不得过度比对 isBroken、isSealed、Model 或 Texture，避免妖刀（有附魔）与默认封刀模板无法匹配
+            // 1. 双方都有名刀 translationKey 时，只按名刀唯一标识比对。
             if (hasKeyA && hasKeyB) {
                 return Objects.equals(keyA, keyB);
             }
 
-            // 2. 如果两者均未指定名刀 key（如无特殊定义的默认白板刀），按原生 matches 比对
+            // 2. 同一种无名基础刀忽略耐久、断刀、封印和其他组件差异。
             if (!hasKeyA && !hasKeyB) {
-                return ItemStack.matches(stackA, stackB);
+                return true;
             }
 
             // 3. 一方有名刀标识另一方无标识，不相等
@@ -150,15 +191,15 @@ public class EmiSlashBladeFix {
     }
 
     private static String getBladeKey(ItemStack stack) {
+        String baseKey = stack.getItem().getDescriptionId(stack);
         Optional<ISlashBladeState> opt = BladeStateAccess.of(stack);
         if (opt.isPresent()) {
             String key = opt.get().getTranslationKey();
-            if (key != null && !key.isEmpty() && !"item.slashblade.namedblade".equals(key)) {
+            if (key != null && !key.isEmpty()
+                    && !"item.slashblade.namedblade".equals(key)
+                    && !baseKey.equals(key)) {
                 return key;
             }
-        }
-        if (stack.getItem() != SlashBladeItems.SLASHBLADE.get()) {
-            return stack.getItem().getDescriptionId(stack);
         }
         return "";
     }

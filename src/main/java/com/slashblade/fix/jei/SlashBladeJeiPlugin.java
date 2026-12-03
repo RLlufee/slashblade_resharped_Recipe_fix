@@ -41,9 +41,8 @@ public class SlashBladeJeiPlugin implements IModPlugin {
 
     @Override
     public void registerItemSubtypes(ISubtypeRegistration registration) {
-        Item defaultBlade = SlashBladeItems.SLASHBLADE.get();
         for (Item item : BuiltInRegistries.ITEM) {
-            if (item instanceof ItemSlashBlade && item != defaultBlade) {
+            if (item instanceof ItemSlashBlade) {
                 try {
                     registration.registerSubtypeInterpreter(item, EnhancedSlashBladeSubtypeInterpreter.INSTANCE);
                 } catch (Throwable ignored) {
@@ -64,13 +63,16 @@ public class SlashBladeJeiPlugin implements IModPlugin {
         @Override
         public Object getSubtypeData(ItemStack ingredient, mezz.jei.api.ingredients.subtypes.UidContext context) {
             Item item = ingredient.getItem();
-            return BladeStateAccess.of(ingredient).map(state -> {
-                String key = state.getTranslationKey();
-                if (key == null || key.isEmpty() || "item.slashblade.namedblade".equals(key)) {
-                    return item != SlashBladeItems.SLASHBLADE.get() ? item.getDescriptionId(ingredient) : "";
-                }
-                return key;
-            }).orElseGet(() -> item != SlashBladeItems.SLASHBLADE.get() ? item.getDescriptionId(ingredient) : "");
+            String baseKey = item.getDescriptionId(ingredient);
+            String key = BladeStateAccess.of(ingredient)
+                    .map(ISlashBladeState::getTranslationKey)
+                    .orElse("");
+            if (key == null || key.isEmpty()
+                    || "item.slashblade.namedblade".equals(key)
+                    || baseKey.equals(key)) {
+                return baseKey;
+            }
+            return key;
         }
 
         @Override
