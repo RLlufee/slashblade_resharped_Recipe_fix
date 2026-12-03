@@ -12,6 +12,7 @@ import net.minecraftforge.registries.ForgeRegistries;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.lang.reflect.Proxy;
+import java.util.HashMap;
 import java.util.Map;
 import java.util.Objects;
 
@@ -102,13 +103,25 @@ public class EmiSlashBladeFix {
             Field comparisonsField = defaultsClass.getDeclaredField("comparisons");
             comparisonsField.setAccessible(true);
             Object mapObj = comparisonsField.get(null);
-            if (mapObj instanceof Map<?, ?> rawMap) {
-                Map<Object, Object> comparisons = (Map<Object, Object>) rawMap;
+            if (!(mapObj instanceof Map<?, ?> rawMap)) {
+                return;
+            }
+
+            Map<Object, Object> comparisons = (Map<Object, Object>) rawMap;
+            try {
                 for (Item item : ForgeRegistries.ITEMS) {
                     if (item instanceof ItemSlashBlade) {
                         comparisons.put(item, safeComparison);
                     }
                 }
+            } catch (UnsupportedOperationException immutableMap) {
+                comparisons = new HashMap<>(comparisons);
+                for (Item item : ForgeRegistries.ITEMS) {
+                    if (item instanceof ItemSlashBlade) {
+                        comparisons.put(item, safeComparison);
+                    }
+                }
+                comparisonsField.set(null, comparisons);
             }
         } catch (Throwable ignored) {
         }
@@ -176,11 +189,9 @@ public class EmiSlashBladeFix {
         String baseKey = stack.getItem().getDescriptionId();
         String key = "";
 
-        if (nbt != null && nbt.contains("bladeState")) {
-            CompoundTag state = nbt.getCompound("bladeState");
-            if (state.contains("translationKey")) {
-                key = state.getString("translationKey");
-            }
+        CompoundTag state = getBladeStateTag(nbt);
+        if (state != null && state.contains("translationKey")) {
+            key = state.getString("translationKey");
         }
 
         if ((key == null || key.isEmpty()) && stack.getItem() instanceof ItemSlashBlade) {
@@ -195,5 +206,19 @@ public class EmiSlashBladeFix {
             return "";
         }
         return key;
+    }
+
+    private static CompoundTag getBladeStateTag(CompoundTag nbt) {
+        if (nbt == null) {
+            return null;
+        }
+        if (nbt.contains("bladeState")) {
+            return nbt.getCompound("bladeState");
+        }
+        // EMI 1.20 序列化器把 Capability 状态放在 Parent 标签中。
+        if (nbt.contains("Parent")) {
+            return nbt.getCompound("Parent");
+        }
+        return null;
     }
 }
