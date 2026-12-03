@@ -4,7 +4,7 @@ import com.slashblade.fix.SlashBladeResharpedFix;
 import mezz.jei.api.IModPlugin;
 import mezz.jei.api.JeiPlugin;
 import mezz.jei.api.constants.VanillaTypes;
-import mezz.jei.api.ingredients.subtypes.UidContext;
+import mezz.jei.api.ingredients.subtypes.IIngredientSubtypeInterpreter;
 import mezz.jei.api.registration.IRecipeRegistration;
 import mezz.jei.api.registration.ISubtypeRegistration;
 import mezz.jei.api.registration.IVanillaCategoryExtensionRegistration;
@@ -15,20 +15,24 @@ import mods.flammpfeil.slashblade.item.ItemSlashBlade;
 import mods.flammpfeil.slashblade.recipe.SlashBladeShapedRecipe;
 import mods.flammpfeil.slashblade.registry.slashblade.SlashBladeDefinition;
 import net.minecraft.client.Minecraft;
+import net.minecraft.nbt.CompoundTag;
 import net.minecraft.resources.ResourceLocation;
 import net.minecraft.world.item.Item;
 import net.minecraft.world.item.ItemStack;
 import net.minecraftforge.registries.ForgeRegistries;
 import org.jetbrains.annotations.NotNull;
 
+import java.lang.reflect.Field;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 
 @JeiPlugin
 @SuppressWarnings("removal")
 public class SlashBladeJeiPlugin implements IModPlugin {
 
     public static final ResourceLocation PLUGIN_UID = new ResourceLocation(SlashBladeResharpedFix.MODID, "jei_plugin");
+    private static final String DEFAULT_NAMED_BLADE_KEY = "item.slashblade.namedblade";
 
     @Override
     public @NotNull ResourceLocation getPluginUid() {
@@ -38,46 +42,89 @@ public class SlashBladeJeiPlugin implements IModPlugin {
     @Override
     public void registerItemSubtypes(ISubtypeRegistration registration) {
         for (Item item : ForgeRegistries.ITEMS) {
-            if (item instanceof ItemSlashBlade && item != mods.flammpfeil.slashblade.registry.SlashBladeItems.SLASHBLADE.get()) {
-                if (hasInterpreter(registration, item)) {
-                    continue;
-                }
-                try {
-                    registration.registerSubtypeInterpreter(item, (stack, context) -> {
-                        stack.getCapability(ItemSlashBlade.BLADESTATE).ifPresent(cap -> {
-                            if (stack.hasTag() && stack.getOrCreateTag().contains("bladeState")) {
-                                cap.deserializeNBT(stack.getOrCreateTag().getCompound("bladeState"));
-                            }
-                        });
-                        return stack.getCapability(ItemSlashBlade.BLADESTATE)
-                                .map(cap -> {
-                                    String key = cap.getTranslationKey();
-                                    if (key == null || key.isEmpty() || "item.slashblade.namedblade".equals(key)) {
-                                        return item.getDescriptionId(stack);
-                                    }
-                                    return key;
-                                })
-                                .orElseGet(() -> item.getDescriptionId(stack));
-                    });
-                } catch (Throwable ignored) {
-                }
+            if (item instanceof ItemSlashBlade) {
+                IIngredientSubtypeInterpreter<ItemStack> interpreter = createUnifiedBladeInterpreter(item);
+                registerOrReplaceInterpreter(registration, item, interpreter);
             }
         }
     }
 
-    private boolean hasInterpreter(ISubtypeRegistration registration, Item item) {
+    /**
+     * 统一的拔刀剑 JEI Subtype 解释器：
+     * - 名刀：仅按规范化后的 translationKey 区分；
+     * - 无名基础刀 / 独立刀（大太刀、白鞘、银纸竹光等）：统一按 Item 本身的固定 descriptionId 归类，
+     *   忽略断刀（isBroken）、耐久（Damage）、杀敌/耀魂/精炼/附魔等前置条件 NBT，确保 R/U 键完全互通。
+     */
+    private static IIngredientSubtypeInterpreter<ItemStack> createUnifiedBladeInterpreter(Item item) {
+        final String baseKey = item.getDescriptionId();
+        return (stack, context) -> {
+            String key = extractNormalizedTranslationKey(stack, baseKey);
+            return key.isEmpty() ? baseKey : key;
+        };
+    }
+
+    private static String extractNormalizedTranslationKey(ItemStack stack, String baseKey) {
+        String key = "";
+        if (stack.hasTag()) {
+            CompoundTag rootTag = stack.getTag();
+            if (rootTag != null && rootTag.contains("bladeState")) {
+                CompoundTag bladeState = rootTag.getCompound("bladeState");
+                if (bladeState.contains("translationKey")) {
+                    key = bladeState.getString("translationKey");
+                }
+            }
+        }
+
+        if (key == null || key.isEmpty()) {
+            key = stack.getCapability(ItemSlashBlade.BLADESTATE)
+                    .map(ISlashBladeState::getTranslationKey)
+                    .orElse("");
+        }
+
+        if (key == null || key.isEmpty()
+                || DEFAULT_NAMED_BLADE_KEY.equals(key)
+                || baseKey.equals(key)) {
+            return "";
+        }
+        return key;
+    }
+
+    private void registerOrReplaceInterpreter(
+            ISubtypeRegistration registration,
+            Item item,
+            IIngredientSubtypeInterpreter<ItemStack> interpreter
+    ) {
+        try {
+            removeExistingInterpreter(registration, item);
+            registration.registerSubtypeInterpreter(item, interpreter);
+        } catch (Throwable ignored) {
+        }
+    }
+
+    private void removeExistingInterpreter(ISubtypeRegistration registration, Item item) {
         try {
             if (registration instanceof mezz.jei.library.load.registration.SubtypeRegistration internalReg) {
-                java.lang.reflect.Field mapField = internalReg.getInterpreters().getClass().getDeclaredField("map");
-                mapField.setAccessible(true);
-                java.util.Map<?, ?> map = (java.util.Map<?, ?>) mapField.get(internalReg.getInterpreters());
-                return map != null && map.containsKey(item);
+                Object interpreters = internalReg.getInterpreters();
+                if (interpreters == null) {
+                    return;
+                }
+                for (Field field : interpreters.getClass().getDeclaredFields()) {
+                    field.setAccessible(true);
+                    Object value = field.get(interpreters);
+                    if (value instanceof Map<?, ?> map) {
+                        map.remove(item);
+                    } else if (value != null && value.getClass().getName().contains("Table")) {
+                        try {
+                            var removeMethod = value.getClass().getMethod("remove", Object.class, Object.class);
+                            removeMethod.invoke(value, VanillaTypes.ITEM_STACK, item);
+                        } catch (Throwable ignored) {
+                        }
+                    }
+                }
             }
         } catch (Throwable ignored) {
         }
-        return false;
     }
-
 
     @Override
     public void registerVanillaCategoryExtensions(IVanillaCategoryExtensionRegistration registration) {
@@ -106,11 +153,11 @@ public class SlashBladeJeiPlugin implements IModPlugin {
                 try {
                     ItemStack blade = definition.getBlade();
                     if (!blade.isEmpty()) {
-                        blade.getCapability(ItemSlashBlade.BLADESTATE).ifPresent(cap -> {
-                            if (blade.hasTag() && blade.getOrCreateTag().contains("bladeState")) {
-                                cap.deserializeNBT(blade.getOrCreateTag().getCompound("bladeState"));
-                            }
-                        });
+                        if (blade.hasTag() && blade.getTag() != null && blade.getTag().contains("bladeState")) {
+                            CompoundTag bladeState = blade.getTag().getCompound("bladeState");
+                            blade.getCapability(ItemSlashBlade.BLADESTATE)
+                                    .ifPresent(cap -> cap.deserializeNBT(bladeState));
+                        }
                         bladesToAdd.add(blade);
                     }
                 } catch (Exception ignored) {

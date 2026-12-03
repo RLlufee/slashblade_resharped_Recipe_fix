@@ -1,13 +1,11 @@
 package com.slashblade.fix.jei;
 
-import mezz.jei.api.constants.VanillaTypes;
 import mezz.jei.api.gui.builder.IRecipeLayoutBuilder;
 import mezz.jei.api.gui.builder.IRecipeSlotBuilder;
 import mezz.jei.api.gui.ingredient.ICraftingGridHelper;
 import mezz.jei.api.recipe.IFocusGroup;
 import mezz.jei.api.recipe.category.extensions.vanilla.crafting.ICraftingCategoryExtension;
 import mods.flammpfeil.slashblade.SlashBlade;
-import mods.flammpfeil.slashblade.capability.slashblade.ISlashBladeState;
 import mods.flammpfeil.slashblade.item.ItemSlashBlade;
 import mods.flammpfeil.slashblade.item.SwordType;
 import mods.flammpfeil.slashblade.recipe.RequestDefinition;
@@ -109,9 +107,10 @@ public class SlashBladeCraftingCategoryExtension implements ICraftingCategoryExt
 
     public ItemStack getOutputStack() {
         ResourceLocation outputBlade = recipe.getOutputBlade();
+        boolean hasNamedOutput = isNamedBladeId(outputBlade);
 
         // 1. 优先尝试从拔刀剑定义注册表中获取权威成品（无论物理上是基底刀还是独立刀物品）
-        if (outputBlade != null && !outputBlade.equals(SlashBlade.prefix("none"))) {
+        if (hasNamedOutput) {
             ItemStack resolved = getBladeFromRegistry(outputBlade);
             if (!resolved.isEmpty()) {
                 return resolved;
@@ -126,18 +125,30 @@ public class SlashBladeCraftingCategoryExtension implements ICraftingCategoryExt
             ItemStack result = recipe.getResultItem(access);
             if (!result.isEmpty()) {
                 syncCapFromNbt(result);
-                ensureBladeStateInitialized(result, outputBlade);
+                // 仅在配方明确指定了名刀输出时补全 translationKey，避免给白板基础刀（大太刀/白鞘/银纸竹光等）注入伪 key
+                if (hasNamedOutput) {
+                    ensureBladeStateInitialized(result, outputBlade);
+                }
                 return result;
             }
         } catch (Exception ignored) {
         }
 
         // 3. 权威定义与配方自主解析均未成功时的智能保底
-        return outputBlade != null ? createFallbackBlade(outputBlade) : ItemStack.EMPTY;
+        if (hasNamedOutput) {
+            return createFallbackBlade(outputBlade);
+        }
+        return outputBlade != null ? new ItemStack(SlashBladeItems.SLASHBLADE.get()) : ItemStack.EMPTY;
+    }
+
+    private static boolean isNamedBladeId(@Nullable ResourceLocation bladeName) {
+        return bladeName != null
+                && !bladeName.equals(SlashBlade.prefix("none"))
+                && !bladeName.equals(SlashBlade.prefix("slashblade"));
     }
 
     private ItemStack getBladeFromRegistry(ResourceLocation bladeName) {
-        if (bladeName == null || bladeName.equals(SlashBlade.prefix("none"))) {
+        if (!isNamedBladeId(bladeName)) {
             return ItemStack.EMPTY;
         }
         try {
@@ -175,7 +186,7 @@ public class SlashBladeCraftingCategoryExtension implements ICraftingCategoryExt
             }
         }
         ItemStack blade = new ItemStack(item);
-        if (bladeName != null) {
+        if (isNamedBladeId(bladeName)) {
             String translationKey = Util.makeDescriptionId("item", bladeName);
             CompoundTag tag = blade.getOrCreateTagElement("bladeState");
             tag.putString("translationKey", translationKey);
@@ -186,7 +197,7 @@ public class SlashBladeCraftingCategoryExtension implements ICraftingCategoryExt
     }
 
     private static void ensureBladeStateInitialized(ItemStack blade, @Nullable ResourceLocation bladeName) {
-        if (blade.isEmpty() || !(blade.getItem() instanceof ItemSlashBlade)) {
+        if (blade.isEmpty() || !(blade.getItem() instanceof ItemSlashBlade) || !isNamedBladeId(bladeName)) {
             return;
         }
         syncCapFromNbt(blade);
@@ -198,26 +209,23 @@ public class SlashBladeCraftingCategoryExtension implements ICraftingCategoryExt
                 .orElse(true);
 
         if (needsKey) {
-            ResourceLocation targetId = bladeName;
-            if (targetId == null) {
-                targetId = ForgeRegistries.ITEMS.getKey(blade.getItem());
-            }
-            if (targetId != null) {
-                String translationKey = Util.makeDescriptionId("item", targetId);
-                CompoundTag tag = blade.getOrCreateTagElement("bladeState");
-                tag.putString("translationKey", translationKey);
-                tag.putBoolean("isNonEmpty", true);
-                syncCapFromNbt(blade);
-            }
+            String translationKey = Util.makeDescriptionId("item", bladeName);
+            CompoundTag tag = blade.getOrCreateTagElement("bladeState");
+            tag.putString("translationKey", translationKey);
+            tag.putBoolean("isNonEmpty", true);
+            syncCapFromNbt(blade);
         }
     }
 
     private static void syncCapFromNbt(ItemStack blade) {
-        blade.getCapability(ItemSlashBlade.BLADESTATE).ifPresent(cap -> {
-            if (blade.hasTag() && blade.getOrCreateTag().contains("bladeState")) {
-                cap.deserializeNBT(blade.getOrCreateTag().getCompound("bladeState"));
-            }
-        });
+        if (!blade.hasTag()) {
+            return;
+        }
+        CompoundTag rootTag = blade.getTag();
+        if (rootTag != null && rootTag.contains("bladeState")) {
+            blade.getCapability(ItemSlashBlade.BLADESTATE)
+                    .ifPresent(cap -> cap.deserializeNBT(rootTag.getCompound("bladeState")));
+        }
     }
 
     @Nullable
@@ -233,7 +241,7 @@ public class SlashBladeCraftingCategoryExtension implements ICraftingCategoryExt
 
     private List<ItemStack> getBladeDisplayStacks(SlashBladeIngredient ingredient, @Nullable RequestDefinition req) {
         List<ItemStack> list = new ArrayList<>();
-        if (req != null && req.name() != null && !req.name().equals(SlashBlade.prefix("none"))) {
+        if (req != null && isNamedBladeId(req.name())) {
             ItemStack stack = getBladeFromRegistry(req.name());
             if (stack.isEmpty()) {
                 stack = createFallbackBlade(req.name());
@@ -248,14 +256,12 @@ public class SlashBladeCraftingCategoryExtension implements ICraftingCategoryExt
             if (items.length > 0) {
                 for (ItemStack item : items) {
                     ItemStack copy = item.copy();
+                    // 仅同步已有 NBT 到 Capability，不再给无名基础刀（大太刀/白鞘/银纸竹光等）强行写入 translationKey
                     syncCapFromNbt(copy);
-                    if (copy.getItem() instanceof ItemSlashBlade) {
-                        ensureBladeStateInitialized(copy, null);
-                    }
                     list.add(copy);
                 }
             } else {
-                list.add(createFallbackBlade(SlashBlade.prefix("slashblade")));
+                list.add(new ItemStack(SlashBladeItems.SLASHBLADE.get()));
             }
         }
         return list;
